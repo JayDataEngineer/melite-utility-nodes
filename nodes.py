@@ -18,9 +18,9 @@ Design rationale:
     existing glb_path input without graph changes.
 
   TypedModelDir — same idea but for directory roots. AnigenLoader's
-    ``ckpt_root`` is a STRING defaulting to /mnt/data/models/3d/anigen/ckpts.
-    TypedModelDir lists subdirectories of a configured root, returning a
-    STRING path. Used as a drop-in replacement for raw STRING ckpt_root.
+    ``ckpt_root`` is a raw STRING path input. TypedModelDir lists
+    subdirectories of a configured root, returning a STRING path.
+    Used as a drop-in replacement for raw STRING ckpt_root.
 """
 from __future__ import annotations
 
@@ -69,7 +69,7 @@ def _ensure_in_output(glb_path: str) -> tuple[str, str, str]:
     Returns ``(filename, subfolder, type)`` for the three_model UI data.
 
     If the file is already in output/, returns its relative position.
-    If it's elsewhere (input/, /tmp/, /mnt/data/), creates a symlink in
+    If it's elsewhere (input/, a state output tree), creates a symlink in
     output/ so /view can serve it. Falls back to copy if symlink fails
     (cross-device) and the file is under _MAX_COPY_BYTES.
 
@@ -146,9 +146,8 @@ class GLBPreview:
     ComfyUI-3D-Pack's viewer renders. The path passes through unchanged
     so downstream nodes still receive it.
 
-    If the GLB lives outside ComfyUI's output/ directory (e.g. in /tmp/
-    or /mnt/data/), it's symlinked into output/ so the /view endpoint can
-    serve it to the browser.
+    If the GLB lives outside ComfyUI's output/ directory, it's symlinked
+    into output/ so the /view endpoint can serve it to the browser.
 
     Use cases:
       - Preview an intermediate Trellis mesh before auto-rigging.
@@ -283,15 +282,18 @@ class GLBLoader:
 class TypedModelDir:
     """Select a model subdirectory from a configured root via dropdown.
 
-    Replaces the raw STRING inputs on nodes like AniGenLoader where users
-    had to type paths like ``/mnt/data/models/3d/anigen/ckpts``. Instead,
-    the user picks from a dropdown of subdirectories under the configured
-    model root.
+    Replaces raw STRING inputs where users had to hand-type absolute
+    checkpoint roots. Instead, the user picks from a dropdown of
+    subdirectories under the configured model root.
 
-    The root is resolved from (in priority order):
-      1. The ``model_root`` input slot (if wired).
-      2. The ``MODEL_ROOT_<KEY>`` environment variable.
-      3. The ``default_root`` parameter.
+    VENDOR RE-CURE (2026-11-01) — COMFYUI EXTENSION NEVER USE ENV
+    VARIABLES. The root resolves from ComfyUI's folder machinery or
+    the wired graph input, never process env. For ``custom`` the
+    ``custom_root`` input is the root. For a named key the
+    folder_paths category of the same name carries the root (the
+    endpoint statement's extra_model_folders key); when the category
+    is unseated, the wired ``custom_root`` input is the fallback —
+    a missing root refuses loud naming the category + the input.
 
     Returns the full path as a STRING so it drops into any existing
     path input slot.
@@ -299,8 +301,8 @@ class TypedModelDir:
 
     @classmethod
     def INPUT_TYPES(cls):
-        # The root key determines which env var to check.
-        # E.g. key="anigen" → MODEL_ROOT_ANIGEN.
+        # The root key selects the folder_paths category carrying it.
+        # E.g. key="anigen" → the "anigen" extra_model_folders key.
         return {
             "required": {
                 "root_key": (
@@ -309,8 +311,8 @@ class TypedModelDir:
                         "default": "custom",
                         "tooltip": (
                             "Which model root to browse. Selects the "
-                            "env var MODEL_ROOT_<KEY>. Use 'custom' to "
-                            "type an explicit root path."
+                            "folder_paths category of the same name. "
+                            "Use 'custom' to type an explicit root path."
                         ),
                     },
                 ),
@@ -322,7 +324,8 @@ class TypedModelDir:
                         "forceInput": True,
                         "tooltip": (
                             "Explicit root path (used when root_key="
-                            "'custom' or when the env var is not set)."
+                            "'custom' or when the folder category is "
+                            "not seated)."
                         ),
                     },
                 ),
@@ -343,8 +346,10 @@ class TypedModelDir:
         root = self._resolve_root(root_key, custom_root)
         if not root or not os.path.isdir(root):
             raise FileNotFoundError(
-                f"Model root not found or not a directory: {root}\n"
-                f"Set MODEL_ROOT_{root_key.upper()} or provide custom_root."
+                f"Model root not found or not a directory: {root!r} "
+                f"(root_key={root_key!r} — seat the {root_key} key in "
+                f"the endpoint statement's extra_model_folders or wire "
+                f"an explicit custom_root)."
             )
         # Return the root itself. Downstream nodes (AniGenLoader etc.)
         # take it from here. The user connects this output to ckpt_root.
@@ -352,14 +357,18 @@ class TypedModelDir:
 
     @classmethod
     def _resolve_root(cls, root_key: str, custom_root: str) -> str:
-        """Resolve the model root directory from env var or custom_root."""
+        """Resolve the model root from folder_paths or custom_root."""
         if root_key == "custom":
             return custom_root.strip()
-        env_var = f"MODEL_ROOT_{root_key.upper()}"
-        env_val = os.environ.get(env_var, "").strip()
-        if env_val:
-            return env_val
-        # Fall back to custom_root if the env var isn't set.
+        try:
+            import folder_paths
+            hits = folder_paths.get_folder_paths(root_key)
+        except ImportError:
+            hits = []
+        if hits:
+            return hits[0]
+        # Fall back to the wired custom_root when the category is
+        # unseated (the picker then lists it, or refuses loud above).
         return custom_root.strip()
 
     @classmethod
@@ -379,8 +388,7 @@ class TypedModelDir:
 # Each loader node (KimodoLoader ``model_name``, HYMotionTextTo3D
 # ``model_path``, SeeThroughDecompose ``layerdiff_path``/``marigold_path``)
 # exposes a raw STRING input. That forces canvas users to hand-type
-# absolute paths like
-#   /mnt/data/models/image-gen/comfyui/HY-Motion/ckpts/tencent/HY-Motion-1.0
+# absolute checkpoint paths by hand.
 #
 # These pickers apply the same COMBO-dropdown pattern as GLBLoader: they
 # enumerate the real model subdirectories on disk at INPUT_TYPES time and
@@ -389,21 +397,17 @@ class TypedModelDir:
 # model_path/model_name explicitly) is untouched.
 
 def _picker_root(
-    env_var: str,
     folder_category: str | None = None,
     folder_sub: str = "",
 ) -> str:
-    """Resolve a picker root: deployment env, then ComfyUI folders.
+    """Resolve a picker root: ComfyUI folder_paths category ONLY.
 
-    Estate §3.14 (2026-11-01) — no hardcoded /mnt/data literals. The
-    deployment env var (lanes.env EnvironmentFile) wins; then the
-    folder_paths category (+ optional subdir); otherwise "" — the
-    picker lists nothing and pick() refuses loud via the existing
-    "(no model directories found)" arm.
+    VENDOR RE-CURE (2026-11-01) — no hardcoded absolute model roots,
+    no deployment env. The folder_paths category (+ optional subdir)
+    carries the root; otherwise "" — the picker lists nothing and
+    pick() refuses loud via the existing "(no model directories
+    found)" arm, naming the category seat.
     """
-    env = os.environ.get(env_var, "").strip()
-    if env:
-        return env
     if folder_category:
         try:
             import folder_paths
@@ -418,8 +422,6 @@ def _picker_root(
 def _make_model_dir_picker(
     node_name: str,
     display_name: str,
-    env_var: str,
-    default_root: str = "",
     folder_category: str | None = None,
     folder_sub: str = "",
     path_format: str = "path",
@@ -427,41 +429,36 @@ def _make_model_dir_picker(
 ):
     """Factory for a model-directory dropdown node.
 
+    VENDOR RE-CURE (2026-11-01) — every location rides ComfyUI's
+    folder machinery (never process env, never a hardcoded root).
+
     Args:
         node_name: ComfyUI node class name (also the mapping key).
         display_name: Human-readable name for the node menu.
-        env_var: Environment variable holding the root directory
-            (the deployment seat — lanes.env EnvironmentFile).
-        default_root: Legacy fallback root. Estate §3.14: new
-            registrations pass "" and ride folder_category instead;
-            remaining uses are rostered owed (report 2026-11-01).
         folder_category: ComfyUI folder_paths category carrying the
             root (endpoint statement's extra_model_folders key).
         folder_sub: Subdir under the category root (DECL lane_homes).
         path_format: What the node returns for the selected subdir:
             - "path"       → absolute path to the subdir
             - "name"       → bare subdir name (e.g. Kimodo model_name,
-                             which load_model resolves against CHECKPOINT_DIR)
+                             which the loader resolves against the
+                             avatar folder category)
             - "nested"     → ``<root>/<subdir>/<subdir>`` (HY-Motion's
                              ckpt layout puts the model dir inside a
                              same-named wrapper dir).
     """
-    # Estate §3.14: the root resolves deployment-env, then ComfyUI
-    # folders (folder_category/folder_sub), then "" — the picker then
-    # lists nothing and pick() refuses loud. default_root is legacy.
+    # VENDOR RE-CURE: one resolution for every door (INPUT_TYPES, pick,
+    # IS_CHANGED) — the folder_category/folder_sub root, else "" (the
+    # loud not-found arm naming the category seat).
     if not tooltip:
         tooltip = (
-            f"Model subdirectory under {env_var}"
-            + (f" / {folder_category}/{folder_sub}" if folder_category else "")
-            + f" (set {env_var} to override)."
+            f"Model subdirectory under the {folder_category}"
+            + (f"/{folder_sub}" if folder_sub else "")
+            + " folder category (endpoint extra_model_folders)."
         )
 
-    # Estate §3.14: one resolution for every door (INPUT_TYPES, pick,
-    # IS_CHANGED) — legacy default_root, else deployment env, else
-    # ComfyUI folders, else "" (the loud not-found arm).
     def _resolve() -> str:
-        return default_root or _picker_root(
-            env_var, folder_category, folder_sub)
+        return _picker_root(folder_category, folder_sub)
 
     class _ModelDirPicker:
         @classmethod
@@ -491,11 +488,14 @@ def _make_model_dir_picker(
         def pick(self, model_dir: str):
             if model_dir.startswith("("):
                 raise ValueError(
-                    f"No model directories found — set {env_var} in the "
-                    f"engine's environment (melite-comfyui.service unit "
-                    f"override, or lanes.env for lane-run engines) or seat "
-                    f"the {folder_category or '(no category)'} key in the "
-                    f"endpoint statement's extra_model_folders."
+                    f"No model directories found — seat the "
+                    f"{folder_category or '(no category)'} key in the "
+                    f"endpoint statement's extra_model_folders and "
+                    f"regenerate data/runtime/comfyui/"
+                    f"extra_model_paths.yaml (node "
+                    f"--experimental-strip-types "
+                    f"packages/engines/comfyui-cordis/scripts/"
+                    f"provision.ts paths)."
                 )
             root = _resolve()
             if path_format == "name":
@@ -521,54 +521,56 @@ def _make_model_dir_picker(
     return _ModelDirPicker
 
 
-# KimodoLoader.model_name — load_model() resolves the name against
-# CHECKPOINT_DIR, so we return the bare subdir name. Estate §3.14: the
-# root rides the deployment env, then ComfyUI's avatar folder key
-# (DECL lane_homes avatar/kimodo) — no literal, no silent fallback.
+# KimodoLoader.model_name — the loader resolves the bare name against
+# the avatar folder category, so we return the bare subdir name.
+# VENDOR RE-CURE: the root rides ComfyUI's avatar folder key (DECL
+# lane_homes avatar/kimodo) — no literal, no env, no silent fallback.
 KimodoModelDir = _make_model_dir_picker(
     node_name="KimodoModelDir",
     display_name="Kimodo",
-    env_var="CHECKPOINT_DIR",
     folder_category="avatar",
     folder_sub="kimodo",
     path_format="name",
     tooltip=(
         "Kimodo checkpoint (model_name). The name is resolved against "
-        "CHECKPOINT_DIR by kimodo.load_model; the root rides the "
-        "deployment env, then ComfyUI's avatar folder key."
+        "ComfyUI's avatar folder key (DECL lane_homes avatar/kimodo)."
     ),
 )
 
 # HYMotionTextTo3D.model_path — the ckpt lives at
 # <root>/<variant>/<variant> (wrapper dir + same-named model dir).
+# VENDOR RE-CURE: the root rides ComfyUI's hymotion folder key — the
+# picker lists nothing and pick() refuses loud until the key is seated.
 HYMotionModelDir = _make_model_dir_picker(
     node_name="HYMotionModelDir",
     display_name="HY-Motion",
-    env_var="HYMOTION_MODEL_ROOT",
+    folder_category="hymotion",
     path_format="nested",
     tooltip=(
         "HY-Motion checkpoint variant. Resolves to the nested model path "
-        "<root>/<variant>/<variant> expected by HYMotionTextTo3D."
+        "<root>/<variant>/<variant> expected by HYMotionTextTo3D; the "
+        "root rides ComfyUI's hymotion folder key."
     ),
 )
 
 # SeeThroughDecompose.layerdiff_path / marigold_path — pick the model
-# root once, wire the output to either input as needed.
+# root once, wire the output to either input as needed. VENDOR RE-CURE:
+# the root rides ComfyUI's seethrough folder key.
 SeeThroughModelDir = _make_model_dir_picker(
     node_name="SeeThroughModelDir",
     display_name="See-Through",
-    env_var="SEETHROUGH_MODEL_ROOT",
+    folder_category="seethrough",
     path_format="path",
     tooltip=(
-        "See-Through model subdirectory (layerdiff3d, marigold, …). "
-        "Wire this into SeeThroughDecompose's layerdiff_path or "
-        "marigold_path."
+        "See-Through model subdirectory (layerdiff3d, marigold, …) under "
+        "ComfyUI's seethrough folder key. Wire this into "
+        "SeeThroughDecompose's layerdiff_path or marigold_path."
     ),
 )
 
 # AniGenLoader.ckpt_root — the root itself is the checkpoint directory;
-# TypedModelDir already covers this via MODEL_ROOT_ANIGEN, so no separate
-# picker node is needed here.
+# TypedModelDir already covers this, so no separate picker node is needed
+# here.
 
 
 # ════════════════════════════════════════════════════════════════════════
