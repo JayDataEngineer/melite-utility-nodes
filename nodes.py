@@ -1333,8 +1333,48 @@ def _resolve_media_path(raw: str, who: str) -> str:
 # ════════════════════════════════════════════════════════════════════════
 
 _H3_CHAINS_DIRNAME = "h3_chains"
+_H3_LAYOUT_RELPATH = os.path.join(".h3", "layout.json")
+_H3_LAYOUT_FORMAT = "h3_directory_layout"
+_H3_LAYOUT_VERSION = 1
 _CHECKPOINT_RE = _re.compile(r"^clip_(\d{4})\.([0-9a-f]{32})\.json$")
 _RUN_NAME_RE = _re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def _h3_layout_organized(project: str) -> bool | None:
+    """The pack family's own layout-marker read (chain_layout.py's
+    `_layout` predicate: format h3_directory_layout, version 1). The
+    listing pack must never import the writer's internals — a
+    dependency on the upstream pack would couple a reader to its
+    change surface — so the marker is read directly here: True when
+    organized (state lives under .h3/), False when absent (the
+    legacy tree), None when a marker exists but fails the format
+    check.
+    @param project: the run's project directory
+    @returns True/False/None per the marker above"""
+    import json
+
+    marker = os.path.join(project, _H3_LAYOUT_RELPATH)
+    try:
+        with open(marker, encoding="utf-8") as handle:
+            value = json.load(handle)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    if (isinstance(value, dict)
+            and value.get("format") == _H3_LAYOUT_FORMAT
+            and value.get("version") == _H3_LAYOUT_VERSION):
+        return True
+    return None
+
+
+def _h3_state_root(project: str) -> str:
+    """The state root for a run project (chain_layout.py's
+    state_root, the pack family's own law): the .h3/ directory when
+    the layout is organized, the project itself when legacy.
+    @param project: the run's project directory
+    @returns the directory holding the checkpoints/ directory"""
+    if _h3_layout_organized(project):
+        return os.path.join(project, ".h3")
+    return project
 
 
 def _h3_chains_root() -> str:
@@ -1355,8 +1395,16 @@ def _h3_chain_run_names() -> list[str]:
 
 
 def _h3_chain_scene_revisions(run_name: str) -> dict[int, list[str]]:
-    """Scene → saved revision ids, ordered by checkpoint mtime."""
-    checkpoints = os.path.join(_h3_chains_root(), run_name, "checkpoints")
+    """Scene → saved revision ids, ordered by checkpoint mtime.
+
+    The checkpoints directory rides the run's own state root: the
+    pack family's layouts dual (chain_layout.py's state_root law) —
+    organized runs (the layout marker present, every real chain the
+    Context-Loop pack writes) checkpoint under
+    ``<run>/.h3/checkpoints/``; a run with no marker reads the
+    legacy ``<run>/checkpoints/`` tree."""
+    project = os.path.join(_h3_chains_root(), run_name)
+    checkpoints = os.path.join(_h3_state_root(project), "checkpoints")
     try:
         names = sorted(os.listdir(checkpoints))
     except FileNotFoundError:
@@ -1386,7 +1434,8 @@ def _h3_chain_runs_command(request):
             "run_name": name,
             "scenes": len(scenes),
             "updated": os.path.getmtime(
-                os.path.join(root, name, "checkpoints")),
+                os.path.join(_h3_state_root(os.path.join(root, name)),
+                             "checkpoints")),
         })
     return _json_response({"runs": runs})
 
