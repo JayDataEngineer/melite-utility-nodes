@@ -1440,6 +1440,22 @@ def _h3_chain_runs_command(request):
     return _json_response({"runs": runs})
 
 
+def _h3_checkpoint_readable(project: str, scene: int, revision: str) -> bool:
+    """Whether the scene's checkpoint sidecar parses as JSON — the F35
+    listing flag: the revision grammar proves a FILE exists, never that
+    it READS (the burn died on a 0-byte manifest the listing still
+    offered). One small json.load per scene row, latest revision only."""
+    path = os.path.join(_h3_state_root(project), "checkpoints",
+                        "clip_%04d.%s.json" % (scene, revision))
+    import json as _json
+    try:
+        with open(path, encoding="utf-8") as handle:
+            _json.load(handle)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
 def _h3_chain_checkpoints_command(request):
     run_name = str(request.query.get("run", "")).strip()
     if not _RUN_NAME_RE.match(run_name):
@@ -1454,11 +1470,14 @@ def _h3_chain_checkpoints_command(request):
             "runs": [n for n in _h3_chain_run_names()
                      if _h3_chain_scene_revisions(n)],
         }, status=404)
+    project = os.path.join(_h3_chains_root(), run_name)
     return _json_response({
         "run_name": run_name,
         "scenes": [
             {"scene": scene, "revisions": revisions,
-             "latest": revisions[-1]}
+             "latest": revisions[-1],
+             "manifest_readable": _h3_checkpoint_readable(
+                 project, scene, revisions[-1])}
             for scene, revisions in sorted(scenes.items())
         ],
     })

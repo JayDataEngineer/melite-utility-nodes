@@ -155,10 +155,30 @@ class ChainStoreListingUnitTest(unittest.TestCase):
         self.assertEqual(
             listing["scenes"],
             [
-                {"scene": 1, "revisions": [_REV_A, newer], "latest": newer},
-                {"scene": 2, "revisions": [_REV_B], "latest": _REV_B},
+                {"scene": 1, "revisions": [_REV_A, newer], "latest": newer,
+                 "manifest_readable": True},
+                {"scene": 2, "revisions": [_REV_B], "latest": _REV_B,
+                 "manifest_readable": True},
             ],
         )
+
+    def test_unreadable_latest_manifest_is_flagged_not_offered_silent(self):
+        # the F35 arm: the revision grammar proves a file exists, never
+        # that it READS — the burn's upscale press died pathless inside
+        # the manager on a 0-byte scene manifest this listing still
+        # offered. The row now carries manifest_readable: False so the
+        # consumer refuses in words before the engine does.
+        latest = "d" * 32
+        path = _checkpoint(self.out, "run_alpha", 2, latest,
+                           mtime=time.time())
+        with open(path, "wb") as handle:
+            handle.write(b"")  # 0 bytes — the burn's empty write
+        listing = self._body(
+            self.nodes._h3_chain_checkpoints_command(
+                _Request(query={"run": "run_alpha"})))
+        rows = {s["scene"]: s for s in listing["scenes"]}
+        self.assertFalse(rows[2]["manifest_readable"])
+        self.assertTrue(rows[1]["manifest_readable"])
 
     def test_unknown_run_refuses_loud_naming_live_runs(self):
         response = self.nodes._h3_chain_checkpoints_command(
