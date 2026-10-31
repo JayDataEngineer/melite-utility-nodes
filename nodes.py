@@ -844,6 +844,18 @@ class MeliteUnload:
     The film tail's decode/encode is CPU-side (PyAV → torch CPU
     tensors), so it never competes with resident weights — the
     default costs nothing and saves minutes on the next run.
+
+    3. THE BENCH-PASS SEAT (F41): a heavy stage (trellis ~17GB)
+       starves every stage after it in one press — the bench pass
+       had no unload boundary between stages, only the FILM path
+       did. The ``video`` input is OPTIONAL for exactly this: wire
+       any prior stage's STRING output (a saved path, a boundary
+       token) into ``after``, leave ``video`` unconnected, set
+       ``unload_models=True`` for a full slate wipe between heavy
+       bricks. ComfyUI schedules the node behind the wired stage
+       and evicts before the next stage allocates. The film law
+       above is unchanged (video still accepted, still the last
+       consumer when wired).
     """
 
     TITLE = "Melite Unload (film boundary)"
@@ -856,10 +868,17 @@ class MeliteUnload:
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "video": ("VIDEO",),
                 "unload_models": ("BOOLEAN", {"default": False}),
             },
             "optional": {
+                "video": ("VIDEO", {
+                    "tooltip": (
+                        "A window's SaveVideo output — the film-tail "
+                        "seat (last consumer: the tensor dies here). "
+                        "OPTIONAL since F41: leave unconnected between "
+                        "non-video stages and chain on `after` alone."
+                    ),
+                }),
                 "after": ("STRING", {
                     "tooltip": (
                         "A PRIOR boundary's token — chains the boundaries "
@@ -870,15 +889,36 @@ class MeliteUnload:
             },
         }
 
-    def unload(self, video, unload_models=False, after=None):
+    def unload(self, unload_models=False, after=None, video=None):
         # ``after`` is the chain's ordering wire only — accepted so
         # ComfyUI schedules this node behind the prior boundary; its
         # value is never read (the token is constant by design).
+        # ``video`` is the film-tail seat only — accepted so the
+        # tensor dies here; never read either.
+        del video
         import comfy.model_management as mm
+        import torch
 
+        def _free_gb() -> float | None:
+            try:
+                if not torch.cuda.is_available():
+                    return None
+                free, _total = torch.cuda.mem_get_info()
+                return free / 1e9
+            except Exception:
+                return None
+
+        before = _free_gb()
         if unload_models:
             mm.unload_all_models()
         mm.soft_empty_cache()
+        after_gb = _free_gb()
+        if before is None or after_gb is None:
+            log.info("MeliteUnload: boundary passed (no CUDA seat)")
+        else:
+            log.info("MeliteUnload: boundary passed (free VRAM %.2f → "
+                     "%.2f GB, unload_models=%s)",
+                     before, after_gb, bool(unload_models))
         return ("melite-film-boundary",)
 
 
