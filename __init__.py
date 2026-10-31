@@ -33,6 +33,13 @@ General-purpose nodes that improve the dev workflow:
                    allocator WITHOUT dropping model weights (the next
                    run pays no reload; unload_models=True for a full wipe).
 
+  MeliteBoundary — the pass seam's memory boundary (F41): a wildcard
+                   passthrough spliced INTO a merged plan's stage-A →
+                   stage-B tensor wire, so the eviction is output-
+                   reachable (DAG-provably between the pair) — the
+                   bench pass's between-stages boundary the film tail
+                   never had. Shares _release_memory() with MeliteUnload.
+
   MeliteConcatVideos — the film-assemble loader: decodes saved window
                    FILES back into the graph (output-dir prefixes →
                    IMAGE + AUDIO + fps), so the film is a pure graph

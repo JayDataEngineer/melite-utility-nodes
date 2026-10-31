@@ -860,6 +860,39 @@ except ImportError:  # standalone tooling/tests never decode media
 import re as _re
 
 
+def _release_memory(unload_models: bool, *, node: str) -> None:
+    """The memory boundary's ONE eviction body (F41): soft-empty the
+    CUDA allocator's cached blocks, optionally unload every resident
+    model first, and log the free-VRAM before/after receipt. Both
+    boundary seats share it — MeliteUnload (the film tail) and
+    MeliteBoundary (the pass seam's in-graph boundary) — so the
+    memory policy keeps one home and one log shape.
+    """
+    import comfy.model_management as mm
+    import torch
+
+    def _free_gb() -> float | None:
+        try:
+            if not torch.cuda.is_available():
+                return None
+            free, _total = torch.cuda.mem_get_info()
+            return free / 1e9
+        except Exception:
+            return None
+
+    before = _free_gb()
+    if unload_models:
+        mm.unload_all_models()
+    mm.soft_empty_cache()
+    after_gb = _free_gb()
+    if before is None or after_gb is None:
+        log.info("%s: boundary passed (no CUDA seat)", node)
+    else:
+        log.info("%s: boundary passed (free VRAM %.2f → "
+                 "%.2f GB, unload_models=%s)",
+                 node, before, after_gb, bool(unload_models))
+
+
 class MeliteUnload:
     """The film tail's memory boundary — ordering wire + memory policy.
 
@@ -948,30 +981,62 @@ class MeliteUnload:
         # ``video`` is the film-tail seat only — accepted so the
         # tensor dies here; never read either.
         del video
-        import comfy.model_management as mm
-        import torch
-
-        def _free_gb() -> float | None:
-            try:
-                if not torch.cuda.is_available():
-                    return None
-                free, _total = torch.cuda.mem_get_info()
-                return free / 1e9
-            except Exception:
-                return None
-
-        before = _free_gb()
-        if unload_models:
-            mm.unload_all_models()
-        mm.soft_empty_cache()
-        after_gb = _free_gb()
-        if before is None or after_gb is None:
-            log.info("MeliteUnload: boundary passed (no CUDA seat)")
-        else:
-            log.info("MeliteUnload: boundary passed (free VRAM %.2f → "
-                     "%.2f GB, unload_models=%s)",
-                     before, after_gb, bool(unload_models))
+        _release_memory(unload_models, node="MeliteUnload")
         return ("melite-film-boundary",)
+
+
+class MeliteBoundary:
+    """The pass seam's memory boundary (F41): sits ON the wire that
+    hands stage A's tensor to stage B in a MERGED multi-stage plan
+    (the bench pass is one prompt; ComfyUI executes only nodes
+    reachable from output nodes, so an unwired boundary between
+    stages is pruned, never executed — the dead-island finding).
+    ``through`` returns the input untouched (wildcard ``*`` — the
+    merge plane is type-blind at splice time; the engine type-
+    validates at /prompt). Because the boundary sits IN the tensor
+    path, the downstream stage's output-reachable subgraph pulls it
+    in: the eviction runs when this node runs, which the DAG proves
+    is after every node the producer depends on and before every
+    consumer of the seam tensor. ``after`` accepts a prior boundary's
+    token (pure ordering, never read) and ``after_out`` returns one,
+    so evictions can chain in stage order later. The film tail's law
+    is unchanged (MeliteUnload); both seats share _release_memory().
+    """
+
+    TITLE = "Melite Boundary (pass seam)"
+    CATEGORY = "melite/film"
+    RETURN_TYPES = ("*", "STRING")
+    RETURN_NAMES = ("through", "after_out")
+    FUNCTION = "boundary"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {"unload_models": ("BOOLEAN", {"default": False})},
+            "optional": {
+                "through": ("*", {
+                    "tooltip": (
+                        "the seam's tensor — returned untouched "
+                        "(the passthrough that keeps this node "
+                        "output-reachable)"
+                    ),
+                }),
+                "after": ("STRING", {
+                    "tooltip": (
+                        "a prior boundary's token — pure ordering, "
+                        "never read"
+                    ),
+                }),
+            },
+        }
+
+    def boundary(self, unload_models=False, through=None, after=None):
+        # ``after`` is chain-ordering only (same law as MeliteUnload's
+        # own ``after``): accepted so boundaries can chain in stage
+        # order; its value is never read.
+        _release_memory(unload_models, node="MeliteBoundary")
+        return (through, after if isinstance(after, str) and after.strip()
+                else "melite-film-boundary")
 
 
 def _resolve_output_prefix(prefix: str) -> str:
@@ -1610,6 +1675,7 @@ NODE_CLASS_MAPPINGS = {
     "SeeThroughModelDir": SeeThroughModelDir,
     "MotionPreview": MotionPreview,
     "MeliteUnload": MeliteUnload,
+    "MeliteBoundary": MeliteBoundary,
     "MeliteConcatVideos": MeliteConcatVideos,
     "MeliteFrameSheet": MeliteFrameSheet,
     "MeliteWaveform": MeliteWaveform,
@@ -1624,6 +1690,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "SeeThroughModelDir": "👕 See-Through Model (dropdown)",
     "MotionPreview": "🏃 Motion Preview",
     "MeliteUnload": "🎬 Melite Unload (film boundary)",
+    "MeliteBoundary": "🎬 Melite Boundary (pass seam)",
     "MeliteConcatVideos": "🎬 Melite Concat Videos (file tail)",
     "MeliteFrameSheet": "🎞️ Melite Frame Sheet (view arm)",
     "MeliteWaveform": "〰️ Melite Waveform (view arm)",
