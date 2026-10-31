@@ -492,8 +492,9 @@ def _make_model_dir_picker(
             if model_dir.startswith("("):
                 raise ValueError(
                     f"No model directories found — set {env_var} in the "
-                    f"engine's environment (lanes.env) or seat the "
-                    f"{folder_category or '(no category)'} key in the "
+                    f"engine's environment (melite-comfyui.service unit "
+                    f"override, or lanes.env for lane-run engines) or seat "
+                    f"the {folder_category or '(no category)'} key in the "
                     f"endpoint statement's extra_model_folders."
                 )
             root = _resolve()
