@@ -388,11 +388,40 @@ class TypedModelDir:
 # with zero graph changes. The headless server path (builders.py passing
 # model_path/model_name explicitly) is untouched.
 
+def _picker_root(
+    env_var: str,
+    folder_category: str | None = None,
+    folder_sub: str = "",
+) -> str:
+    """Resolve a picker root: deployment env, then ComfyUI folders.
+
+    Estate §3.14 (2026-11-01) — no hardcoded /mnt/data literals. The
+    deployment env var (lanes.env EnvironmentFile) wins; then the
+    folder_paths category (+ optional subdir); otherwise "" — the
+    picker lists nothing and pick() refuses loud via the existing
+    "(no model directories found)" arm.
+    """
+    env = os.environ.get(env_var, "").strip()
+    if env:
+        return env
+    if folder_category:
+        try:
+            import folder_paths
+            hits = folder_paths.get_folder_paths(folder_category)
+        except ImportError:
+            hits = []
+        if hits:
+            return os.path.join(hits[0], folder_sub) if folder_sub else hits[0]
+    return ""
+
+
 def _make_model_dir_picker(
     node_name: str,
     display_name: str,
     env_var: str,
-    default_root: str,
+    default_root: str = "",
+    folder_category: str | None = None,
+    folder_sub: str = "",
     path_format: str = "path",
     tooltip: str = "",
 ):
@@ -401,8 +430,14 @@ def _make_model_dir_picker(
     Args:
         node_name: ComfyUI node class name (also the mapping key).
         display_name: Human-readable name for the node menu.
-        env_var: Environment variable holding the root directory.
-        default_root: Fallback root when the env var is unset.
+        env_var: Environment variable holding the root directory
+            (the deployment seat — lanes.env EnvironmentFile).
+        default_root: Legacy fallback root. Estate §3.14: new
+            registrations pass "" and ride folder_category instead;
+            remaining uses are rostered owed (report 2026-11-01).
+        folder_category: ComfyUI folder_paths category carrying the
+            root (endpoint statement's extra_model_folders key).
+        folder_sub: Subdir under the category root (DECL lane_homes).
         path_format: What the node returns for the selected subdir:
             - "path"       → absolute path to the subdir
             - "name"       → bare subdir name (e.g. Kimodo model_name,
@@ -411,16 +446,27 @@ def _make_model_dir_picker(
                              ckpt layout puts the model dir inside a
                              same-named wrapper dir).
     """
+    # Estate §3.14: the root resolves deployment-env, then ComfyUI
+    # folders (folder_category/folder_sub), then "" — the picker then
+    # lists nothing and pick() refuses loud. default_root is legacy.
     if not tooltip:
         tooltip = (
-            f"Model subdirectory under {default_root} "
-            f"(set {env_var} to override)."
+            f"Model subdirectory under {env_var}"
+            + (f" / {folder_category}/{folder_sub}" if folder_category else "")
+            + f" (set {env_var} to override)."
         )
+
+    # Estate §3.14: one resolution for every door (INPUT_TYPES, pick,
+    # IS_CHANGED) — legacy default_root, else deployment env, else
+    # ComfyUI folders, else "" (the loud not-found arm).
+    def _resolve() -> str:
+        return default_root or _picker_root(
+            env_var, folder_category, folder_sub)
 
     class _ModelDirPicker:
         @classmethod
         def INPUT_TYPES(cls):
-            root = os.environ.get(env_var, default_root)
+            root = _resolve()
             dirs = _list_subdirs(root)
             if not dirs:
                 dirs = ["(no model directories found)"]
@@ -445,11 +491,12 @@ def _make_model_dir_picker(
         def pick(self, model_dir: str):
             if model_dir.startswith("("):
                 raise ValueError(
-                    f"No model directories found under "
-                    f"{os.environ.get(env_var, default_root)}. "
-                    f"Set {env_var} or mount the models to enable this node."
+                    f"No model directories found — set {env_var} in the "
+                    f"engine's environment (lanes.env) or seat the "
+                    f"{folder_category or '(no category)'} key in the "
+                    f"endpoint statement's extra_model_folders."
                 )
-            root = os.environ.get(env_var, default_root)
+            root = _resolve()
             if path_format == "name":
                 return (model_dir,)
             if path_format == "nested":
@@ -458,7 +505,7 @@ def _make_model_dir_picker(
 
         @classmethod
         def IS_CHANGED(cls, model_dir: str):
-            root = os.environ.get(env_var, default_root)
+            root = _resolve()
             try:
                 return os.path.getmtime(root)
             except OSError:
@@ -474,16 +521,20 @@ def _make_model_dir_picker(
 
 
 # KimodoLoader.model_name — load_model() resolves the name against
-# CHECKPOINT_DIR, so we return the bare subdir name.
+# CHECKPOINT_DIR, so we return the bare subdir name. Estate §3.14: the
+# root rides the deployment env, then ComfyUI's avatar folder key
+# (DECL lane_homes avatar/kimodo) — no literal, no silent fallback.
 KimodoModelDir = _make_model_dir_picker(
     node_name="KimodoModelDir",
     display_name="Kimodo",
     env_var="CHECKPOINT_DIR",
-    default_root="/mnt/data/models/avatar/kimodo",
+    folder_category="avatar",
+    folder_sub="kimodo",
     path_format="name",
     tooltip=(
         "Kimodo checkpoint (model_name). The name is resolved against "
-        "CHECKPOINT_DIR by kimodo.load_model."
+        "CHECKPOINT_DIR by kimodo.load_model; the root rides the "
+        "deployment env, then ComfyUI's avatar folder key."
     ),
 )
 
@@ -493,7 +544,6 @@ HYMotionModelDir = _make_model_dir_picker(
     node_name="HYMotionModelDir",
     display_name="HY-Motion",
     env_var="HYMOTION_MODEL_ROOT",
-    default_root="/mnt/data/models/image-gen/comfyui/HY-Motion/ckpts/tencent",
     path_format="nested",
     tooltip=(
         "HY-Motion checkpoint variant. Resolves to the nested model path "
@@ -507,7 +557,6 @@ SeeThroughModelDir = _make_model_dir_picker(
     node_name="SeeThroughModelDir",
     display_name="See-Through",
     env_var="SEETHROUGH_MODEL_ROOT",
-    default_root="/mnt/data/models/image/see-through",
     path_format="path",
     tooltip=(
         "See-Through model subdirectory (layerdiff3d, marigold, …). "
