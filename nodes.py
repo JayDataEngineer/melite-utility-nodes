@@ -1881,6 +1881,115 @@ if (_web is not None and _PromptServer is not None and
 
 
 # ════════════════════════════════════════════════════════════════════════
+# MeliteCollectLatents / MeliteListAt — the list door (F62)
+# ════════════════════════════════════════════════════════════════════════
+
+# The list door's pin ceiling: one pin per composed window, matching
+# the h3 compose plane's own MAX_COMPOSED_WINDOWS (timelineContract)
+# — a longer film is refused at the compose door, never here.
+_LIST_DOOR_PINS = 32
+
+
+class MeliteCollectLatents:
+    """Collect N scalar LATENTs into ONE list, in pin order.
+
+    The F62 door's front face: ComfyUI's prompt format wires ONE link
+    per input pin (the engine's validate refuses any other list
+    form), and a list-execution node (INPUT_IS_LIST, such as the
+    refine handoff's chunk list) receives N members only when ONE
+    producer emits them as a single list. This collector is that
+    producer: N optional scalar pins in film order -> one list-typed
+    LATENT output (OUTPUT_IS_LIST). Pin order IS member order; gaps
+    refuse loud — film order is never guessed.
+    """
+
+    RETURN_TYPES = ("LATENT",)
+    OUTPUT_IS_LIST = (True,)
+    FUNCTION = "collect"
+    CATEGORY = "melite/film"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        optional = {f"latent_{i}": ("LATENT",) for i in range(_LIST_DOOR_PINS)}
+        return {"required": {}, "optional": optional}
+
+    def collect(self, **kwargs):
+        wired = [
+            i for i in range(_LIST_DOOR_PINS) if kwargs.get(f"latent_{i}") is not None
+        ]
+        if not wired:
+            raise ValueError(
+                "MeliteCollectLatents wired no latents — connect at least latent_0 "
+                "(pin order is member order; the first member is latent_0)"
+            )
+        if wired != list(range(len(wired))):
+            missing = [
+                f"latent_{i}" for i in range(wired[-1]) if i not in wired
+            ]
+            raise ValueError(
+                f"MeliteCollectLatents has gaps ({', '.join(missing)}) — pin order "
+                "is member order and film order never skips a member; rewire the "
+                "list contiguously from latent_0"
+            )
+        return ([kwargs[f"latent_{i}"] for i in wired],)
+
+
+class MeliteListAt:
+    """Return ONE element of a LATENT list by film-order index.
+
+    The F62 door: a list-producing node (an OUTPUT_IS_LIST execution
+    such as the refine handoff's chunk list) is consumed whole by this
+    node's INPUT_IS_LIST seat, and the chosen element leaves as a
+    plain scalar LATENT — so per-window decode/save chains keep their
+    own deterministic filenames while the producing node keeps its
+    single-execution list semantics. Without this seat ComfyUI maps
+    every downstream node over the whole list and one shared filename
+    prefix suffixed by a counter is the only shape available.
+    """
+
+    INPUT_IS_LIST = True
+    RETURN_TYPES = ("LATENT",)
+    RETURN_NAMES = ("latent",)
+    FUNCTION = "at"
+    CATEGORY = "melite/film"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "items": ("LATENT",),
+                "index": (
+                    "INT",
+                    {
+                        "default": 0,
+                        "min": 0,
+                        "max": _LIST_DOOR_PINS,
+                        "tooltip": (
+                            "The element to take, in the producing list's own "
+                            "order (film order for the refine chunk list)."
+                        ),
+                    },
+                ),
+            }
+        }
+
+    def at(self, items, index):
+        if not isinstance(items, list) or not items:
+            raise ValueError(
+                "MeliteListAt received no list — the items input consumes a "
+                "list-producing LATENT output (an OUTPUT_IS_LIST node); a "
+                "scalar LATENT has no element to take"
+            )
+        i = int(index) if not isinstance(index, list) else int(index[-1])
+        if i < 0 or i >= len(items):
+            raise ValueError(
+                f"MeliteListAt index {i} is outside the {len(items)}-element list — "
+                "the index names an element in the producing list's own order"
+            )
+        return (items[i],)
+
+
+# ════════════════════════════════════════════════════════════════════════
 # Registration
 # ════════════════════════════════════════════════════════════════════════
 NODE_CLASS_MAPPINGS = {
@@ -1895,6 +2004,8 @@ NODE_CLASS_MAPPINGS = {
     "MeliteBoundary": MeliteBoundary,
     "MeliteConcatVideos": MeliteConcatVideos,
     "MeliteOverlapJoinVideos": MeliteOverlapJoinVideos,
+    "MeliteCollectLatents": MeliteCollectLatents,
+    "MeliteListAt": MeliteListAt,
     "MeliteFrameSheet": MeliteFrameSheet,
     "MeliteWaveform": MeliteWaveform,
 }
@@ -1911,6 +2022,8 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "MeliteBoundary": "🎬 Melite Boundary (pass seam)",
     "MeliteConcatVideos": "🎬 Melite Concat Videos (file tail)",
     "MeliteOverlapJoinVideos": "🎬 Melite Overlap Join Videos (file tail)",
+    "MeliteCollectLatents": "🎬 Melite Collect Latents (list door)",
+    "MeliteListAt": "🎬 Melite List At (list element door)",
     "MeliteFrameSheet": "🎞️ Melite Frame Sheet (view arm)",
     "MeliteWaveform": "〰️ Melite Waveform (view arm)",
 }
