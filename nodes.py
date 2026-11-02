@@ -1291,6 +1291,223 @@ class MeliteConcatVideos:
         return (images, {"waveform": waveform, "sample_rate": sample_rate}, fps)
 
 
+class MeliteOverlapJoinVideos:
+    """Load saved window FILES and BLEND the carried overlap at every join.
+
+    The F61 splice seat (the 2026-11-14 refine-seam audit): a refine
+    bag's consecutive windows re-render the same source span — window
+    k's tail and window k+1's head are TWO independent denoise
+    realisations of those frames. ``MeliteConcatVideos`` after a
+    head-trim resolves the duplication with a HARD CUT (the audit's
+    r89→r90 pop: adjacent-frame SSIM 0.495 against the film's 0.605
+    floor); THIS node resolves it with a linear crossfade over the
+    overlap — the skill doc's hand-ffmpeg ``xfade`` recipe made a
+    compose seat (one graph output, no harness media, no host
+    binaries). The blend is a SOFT STEP, never a claim of seamlessness
+    (two renders stay two renders; the honest seamless road is the
+    single window or the future latent carry — the skill doc's own
+    verdict "POPS DO NOT WORK" is about DELIVERY, and this seat is the
+    labelled best join the file plane can mount).
+
+    ``videos``: the concat's own grammar — comma list of output-dir
+    SaveVideo prefixes in film order (+ optional exact ``append`` as
+    the last member).
+
+    ``overlaps``: comma list of whole frame counts, ONE PER JOIN
+    (n−1 entries for n members; a single member has no join and this
+    node is the wrong seat — the concat owns it). Each entry is the
+    overlap BOTH neighbours carry: member k's last ``o`` frames blend
+    into member k+1's first ``o`` frames with the linear ramp
+    ``w[i] = i/(o−1)`` (exactly 0 → exactly 1: the blend begins as
+    the left render and ends as the right render, so neither span
+    boundary steps), so the join CONSUMES the duplication:
+
+        assembled = Σ frames(member k) − Σ overlaps(k)
+
+    Audio crossfades over the SAME span (samples = round(o / fps ×
+    sample_rate), clamped to both members' own head/tail) with the
+    same ramp — the soundtrack never hard-cuts where the picture
+    blends. Channel broadcast to the widest member before the blend
+    (mono → stereo repeats; never a dropped channel).
+
+    ``after``: the MeliteUnload boundary token (REQUIRED, the concat's
+    own law — proof every save completed before any decode).
+
+    Loud refusals (never a silently-wrong film): a malformed overlap
+    list (count or values), an overlap with no un-blended frame left
+    on either side, and the concat's own fps / sample-rate mismatch
+    voices.
+    """
+
+    TITLE = "Melite Overlap Join Videos (file tail)"
+    CATEGORY = "melite/film"
+    RETURN_TYPES = ("IMAGE", "AUDIO", "FLOAT")
+    RETURN_NAMES = ("images", "audio", "fps")
+    FUNCTION = "join"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "videos": ("STRING", {
+                    "default": "",
+                    "multiline": False,
+                    "tooltip": "Comma list of output-dir SaveVideo prefixes, in film order",
+                }),
+                "overlaps": ("STRING", {
+                    "default": "",
+                    "multiline": False,
+                    "tooltip": "Comma list of overlap frame counts — one per join (n−1 for n members)",
+                }),
+                "after": ("STRING", {
+                    "tooltip": "The MeliteUnload boundary token — proof every save completed",
+                }),
+            },
+            "optional": {
+                "append": ("STRING", {
+                    "default": "",
+                    "multiline": False,
+                    "tooltip": "Optional EXACT saved-file path appended as the last member",
+                }),
+            },
+        }
+
+    def join(self, videos, overlaps, after, append=""):
+        if not str(videos).strip():
+            raise RuntimeError(
+                "MeliteOverlapJoinVideos: 'videos' is empty — the film tail "
+                "needs at least one saved window prefix"
+            )
+        if not str(after).strip():
+            raise RuntimeError(
+                "MeliteOverlapJoinVideos: 'after' is empty — wire MeliteUnload's "
+                "token (the ordering proof that every save completed)"
+            )
+        members = _concat_members(videos, str(append or ""))
+        joins = _overlap_counts(str(overlaps), len(members))
+        image_batches = []
+        audio_wavs = []
+        sample_rate = None
+        fps = None
+        for label, path in members:
+            frames, this_fps = _decode_video_frames(path)
+            if fps is None:
+                fps = this_fps
+            elif abs(this_fps - fps) > 0.01:
+                raise RuntimeError(
+                    f"MeliteOverlapJoinVideos: member {label!r} plays at "
+                    f"{this_fps}fps but the film is {fps}fps — every member "
+                    f"must share the clock (never a silently-restamped film)"
+                )
+            audio = _decode_audio_track(path, frames.shape[0] / this_fps)
+            if sample_rate is None:
+                sample_rate = audio["sample_rate"]
+            elif audio["sample_rate"] != sample_rate:
+                raise RuntimeError(
+                    f"MeliteOverlapJoinVideos: member {label!r} samples at "
+                    f"{audio['sample_rate']}Hz but the film runs "
+                    f"{sample_rate}Hz — every member must share the rate"
+                )
+            image_batches.append(frames)
+            audio_wavs.append(audio["waveform"])
+        # channel broadcast to the widest member (the concat's own law,
+        # BEFORE any blend so the ramp mixes like-for-like channels)
+        max_ch = max(w.shape[1] for w in audio_wavs)
+        aligned = []
+        for w in audio_wavs:
+            if w.shape[1] < max_ch:
+                w = w.repeat_interleave(max_ch // w.shape[1], dim=1)
+            aligned.append(w)
+        # the blend walk: fold member k+1 into the running film over
+        # the stated overlap — the ramp is the ONE weight law, shared
+        # by frames and samples (raised midpoints, never an endpoint)
+        images = image_batches[0]
+        waveform = aligned[0]
+        for k, overlap in enumerate(joins):
+            nxt_images = image_batches[k + 1]
+            nxt_wave = aligned[k + 1]
+            if overlap >= images.shape[0] or overlap >= nxt_images.shape[0]:
+                raise RuntimeError(
+                    f"MeliteOverlapJoinVideos: join {k} overlap {overlap} f "
+                    f"against {images.shape[0]} f + {nxt_images.shape[0]} f "
+                    f"members — an overlap must leave an un-blended frame on "
+                    f"both sides (the join consumes the duplication, never "
+                    f"the whole member)"
+                )
+            ramp = _overlap_ramp(overlap, images.dtype).view(overlap, 1, 1, 1)
+            head = nxt_images[:overlap]
+            blended = images[-overlap:] * (1.0 - ramp) + head * ramp
+            images = _torch.cat((images[:-overlap], blended, nxt_images[overlap:]), dim=0)
+            span = min(
+                int(round(overlap / fps * sample_rate)),
+                waveform.shape[2],
+                nxt_wave.shape[2],
+            )
+            if span > 0:
+                a_ramp = _overlap_ramp(span, waveform.dtype).view(1, 1, span)
+                a_blend = (
+                    waveform[..., -span:] * (1.0 - a_ramp)
+                    + nxt_wave[..., :span] * a_ramp
+                )
+                waveform = _torch.cat(
+                    (waveform[..., :-span], a_blend, nxt_wave[..., span:]), dim=2
+                )
+            else:
+                waveform = _torch.cat((waveform, nxt_wave), dim=2)
+        return (images, {"waveform": waveform, "sample_rate": sample_rate}, fps)
+
+
+def _overlap_ramp(count: int, dtype) -> "_torch.Tensor":
+    """The blend's ONE weight law (frames and samples share it): a
+    linear ramp from EXACTLY 0 to EXACTLY 1 — the blend begins as
+    the left render and ENDS as the right render, so neither boundary
+    of the blended span steps (C1 continuity at both ends, the
+    smoothest join the file plane can mount). A single-frame blend
+    is the even mix (there is no walk to make).
+    """
+    if count < 2:
+        return _torch.full((count,), 0.5, dtype=dtype)
+    return _torch.arange(count, dtype=dtype).div_(count - 1)
+
+
+def _overlap_counts(overlaps: str, member_count: int) -> list[int]:
+    """The join grammar's one home (the node body and the unit tests
+    judge the same law): n−1 whole frame counts for n members, each
+    at least one frame (a zero overlap is a plain concat — the other
+    node's seat, refused here so the compose never mounts a blend
+    that blends nothing).
+    """
+    if member_count < 2:
+        raise RuntimeError(
+            "MeliteOverlapJoinVideos: one member has no join — the overlap "
+            "join is for n≥2 films (the plain concat owns single members)"
+        )
+    parts = [p.strip() for p in str(overlaps).split(",") if p.strip()]
+    if len(parts) != member_count - 1:
+        raise RuntimeError(
+            f"MeliteOverlapJoinVideos: {len(parts)} overlap entries against "
+            f"{member_count} members — one overlap per join (n−1), stated "
+            f"in film order"
+        )
+    counts = []
+    for p in parts:
+        try:
+            value = int(p)
+        except ValueError:
+            raise RuntimeError(
+                f"MeliteOverlapJoinVideos: overlap {p!r} is not a whole "
+                f"frame count"
+            ) from None
+        if value < 1:
+            raise RuntimeError(
+                f"MeliteOverlapJoinVideos: overlap {value} f — a join blends "
+                f"at least one frame (a zero overlap is the plain concat's "
+                f"seat, not this node's)"
+            )
+        counts.append(value)
+    return counts
+
+
 class MeliteFrameSheet:
     """One saved video → a contact-sheet IMAGE (evenly spaced frames).
 
@@ -1677,6 +1894,7 @@ NODE_CLASS_MAPPINGS = {
     "MeliteUnload": MeliteUnload,
     "MeliteBoundary": MeliteBoundary,
     "MeliteConcatVideos": MeliteConcatVideos,
+    "MeliteOverlapJoinVideos": MeliteOverlapJoinVideos,
     "MeliteFrameSheet": MeliteFrameSheet,
     "MeliteWaveform": MeliteWaveform,
 }
@@ -1692,6 +1910,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "MeliteUnload": "🎬 Melite Unload (film boundary)",
     "MeliteBoundary": "🎬 Melite Boundary (pass seam)",
     "MeliteConcatVideos": "🎬 Melite Concat Videos (file tail)",
+    "MeliteOverlapJoinVideos": "🎬 Melite Overlap Join Videos (file tail)",
     "MeliteFrameSheet": "🎞️ Melite Frame Sheet (view arm)",
     "MeliteWaveform": "〰️ Melite Waveform (view arm)",
 }
